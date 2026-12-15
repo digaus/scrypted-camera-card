@@ -7,6 +7,19 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
+## [Unreleased]
+
+### Fixed
+
+- **The koush/ha_scrypted route works again with the integration's proxy sessions.** Since
+  koush/ha_scrypted #94 (2026-12-14) its proxy only serves a Home Assistant user: a bearer token,
+  which the browser's own requests and the WebSocket can't carry, or an HttpOnly cookie from its
+  `/api/scrypted_session` endpoint. The card had neither, so every request was refused and the card
+  showed `http response statusCode 401 - retrying` forever. The card now gets that session before
+  it connects and refreshes it every 5 minutes (and when the page becomes visible again), sharing
+  the state with the integration's own `session.js`. An integration from before #94 has no such
+  endpoint and is used as before.
+
 ## [0.5.5] - 2026-08-24
 
 ### Added

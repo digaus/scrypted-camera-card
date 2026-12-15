@@ -294,6 +294,42 @@ const isRefusal = (err) => !!err && err.code === 'unauthorized';
 const resolverError = (message) => Object.assign(new Error(message), { resolver: true });
 const isResolverFailure = (err) => !!err && err.resolver === true;
 
+// Since koush/ha_scrypted #94 (2026-12-14) the proxy only serves a Home Assistant user:
+// a bearer token, which the browser's own requests and the WebSocket can't carry, or the
+// HttpOnly cookie its session endpoint sets for one. Without it every proxy request is a
+// 401. The cookie lasts 15 minutes and is refreshed well inside that. The state lives on
+// window under the key the integration's own session.js uses, so a page that also holds
+// its panel or NVR cards keeps one session and one timer. An integration from before #94
+// has no endpoint (404) and needs no session.
+const PROXY_SESSION_PATH = 'scrypted_session';
+const PROXY_SESSION_REFRESH = 300000;
+
+function refreshProxySession(state) {
+  const hass = state.hass ?? document.querySelector('home-assistant')?.hass;
+  if (!hass?.callApi) return Promise.resolve();
+  state.ready = hass.callApi('POST', PROXY_SESSION_PATH).catch((err) => {
+    // Let the next caller try again rather than reuse the failure.
+    state.ready = undefined;
+    if (err?.status_code === 404) return;
+    throw err;
+  });
+  return state.ready;
+}
+
+export function ensureProxySession(hass) {
+  const state = (window.__scryptedProxySession ??= {});
+  if (hass) state.hass = hass;
+  if (!state.timer) {
+    state.timer = setInterval(() => refreshProxySession(state).catch(() => {}),
+      PROXY_SESSION_REFRESH);
+    // Timers stall while a phone sleeps; the session may have lapsed.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshProxySession(state).catch(() => {});
+    });
+  }
+  return state.ready ?? refreshProxySession(state);
+}
+
 /** A dead RPC peer swallows calls without ever rejecting, which would hang recovery. */
 export const withTimeout = (promise, ms) => Promise.race([
   promise,
@@ -1038,6 +1074,12 @@ class ScryptedCameraCard extends HTMLElement {
         // failures that follow one another are allowed to reach the bound. The fallback
         // counts as worked - the card has a base URL and is about to connect.
         this._resolverFailures = 0;
+        // Only when the proxy is still the route: a fallen-back card talks to the add-on.
+        // Bounded like every other network await here; a session that did not arrive in
+        // time shows up as the proxy's 401 and goes through the normal retry cycle.
+        if (this._route === 'integration') {
+          await withTimeout(ensureProxySession(this._hass), INGRESS_TIMEOUT);
+        }
       } else {
         baseUrl = await withTimeout(this._ingressBaseUrl(gen), INGRESS_TIMEOUT);
         // Inside the ingress branch, not shared: the sentence names the ingress session
@@ -1366,11 +1408,9 @@ class ScryptedCameraCard extends HTMLElement {
    * proxy authenticates server-side and answers /login with the same fields
    * @scrypted/client validates, so connectScryptedClient() cannot tell the two apart.
    *
-   * Deliberately no Supervisor call, no cookie and no keepalive. The symmetry with
-   * _ingressBaseUrl() invites copying its session machinery across, and there is nothing
-   * to copy it for: that machinery keeps a Supervisor-issued ingress session alive,
-   * while the proxy view authenticates every request with the integration's own bearer
-   * token and requires no session of ours. Its absence is not an oversight.
+   * No Supervisor call. Since koush/ha_scrypted #94 the proxy does need a session of
+   * ours, the integration's own cookie rather than an ingress session: _start() gets it
+   * through ensureProxySession() once this returns, see there.
    *
    * Every failure throws a resolverError, and none of them is permanent: panel presence
    * is environment state with real transient windows, because the integration removes
