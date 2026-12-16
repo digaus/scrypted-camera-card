@@ -11,7 +11,8 @@ const REFRESH_MARGIN = 15000;     // extend the RTC session this early
 // timeout of its own, and an add-on that is reachable but unresponsive never
 // rejects - so without these the card sits on a spinner forever and never reaches
 // _scheduleRetry(). Both numbers are reasoned, not measured; PLAN_F05
-// Verification 2 is what confirms or corrects them.
+// Verification 2 is what confirms or corrects them. The proxy session has its own
+// bound, PROXY_SESSION_TIMEOUT.
 // The ingress bound covers three hass.callWS round trips to the *local*
 // Supervisor, which should answer in well under a second. Anything past this is a
 // fault, not slowness, and a different fault from a slow add-on.
@@ -21,6 +22,20 @@ const INGRESS_TIMEOUT = 10000;
 // because a healthy but slow system would then retry forever and look broken to
 // its owner - on other people's hardware before ours.
 const CONNECT_TIMEOUT = 45000;
+// koush/ha_scrypted (since 2026-12-13) only lets a browser through its proxy with a
+// session cookie it issues on an authenticated POST to /api/scrypted_session: HttpOnly,
+// path /api/scrypted/, 15 minutes. Each POST issues a fresh session - the cookie's path
+// keeps it from ever being sent to that endpoint. 5 minutes is the refresh the
+// integration's own panel uses (session.js REFRESH_MS). A success younger than
+// PROXY_SESSION_REUSE is shared by every card's *refresh* instead of posting again (a
+// connect always posts, see requestProxySession()): worst case the cookie is 7.5 minutes
+// old when the next refresh runs, well inside 15. PROXY_SESSION_TIMEOUT bounds each
+// caller's wait and also how long one unanswered POST may block the others.
+// Internal to that integration and undocumented - see PLAN_BUG03.
+const PROXY_SESSION_API = 'scrypted_session';
+const PROXY_SESSION_REFRESH = 300000;
+const PROXY_SESSION_REUSE = 150000;
+const PROXY_SESSION_TIMEOUT = 10000;
 // Quiet period before a connection-relevant config edit is acted on. HA's visual
 // editor emits a config per keystroke and nothing in that contract says whether the
 // user is still typing, so this is the only thing separating "one reconnect when the
@@ -108,9 +123,9 @@ export const DESTINATIONS = ['local', 'remote', 'low-resolution'];
 // Not a config option and no longer an exported list: 0.4.0's `connection` key is gone,
 // because the card can read the one fact that decides this for itself.
 
-// What the integration names its panel: `frontend_url_path=f"{DOMAIN}_{token}"` with
-// DOMAIN = "scrypted", so the prefix is what identifies a candidate and the remainder
-// is the proxy's path token - which is *not* the bearer token, the two differ.
+// What the integration names its panel: `scrypted_<entry_id>` (entry id lowercased),
+// so the prefix is what identifies a candidate and the remainder is the config entry id
+// the proxy is keyed by.
 const PANEL_PREFIX = 'scrypted_';
 
 // Which add-on the card talks to when `source` names none. Not a guess: measured across
@@ -289,10 +304,54 @@ const isRefusal = (err) => !!err && err.code === 'unauthorized';
  * a camera that dropped: they are counted separately and only they are bounded, because
  * a missing integration and a lost stream have nothing to do with each other. The mark
  * rides on the error rather than on a card field so that no path has to remember to
- * clear it, and none of these failures is permanent - see _latchResolver().
+ * clear it, and none of these failures is permanent - see _latchOutage().
  */
 const resolverError = (message) => Object.assign(new Error(message), { resolver: true });
 const isResolverFailure = (err) => !!err && err.resolver === true;
+
+/**
+ * A login that was refused rather than one that failed. Retrying it cannot succeed until
+ * a person changes something, and on the integration route every attempt is worse than
+ * useless: Home Assistant's ban middleware counts each 401 its views raise as a wrong
+ * login against the browser's IP and bans it for all of Home Assistant at the threshold.
+ * Two sources: @scrypted/client's fetcher throws `http response statusCode <n>` for any
+ * non-2xx, and _openProxySession() marks Home Assistant's own refusal with authRejection().
+ */
+const authRejection = (status, message) =>
+  Object.assign(new Error(message), { authRejected: true, status });
+const isAuthRejection = (err) => !!err && (err.authRejected === true
+  || /\bstatusCode 40[13]\b/.test(String(err.message || '')));
+const rejectedStatus = (err) => err.status
+  || Number((/\bstatusCode (40[13])\b/.exec(String(err.message || '')) || [])[1]);
+
+/**
+ * One proxy-session POST per window, not one per card - the integration's own session.js
+ * coordinates the same way. Concurrent callers share the request in flight; a caller that
+ * passes maxAge > 0 also accepts a success younger than that. maxAge 0 (a fresh connect)
+ * always posts or joins a post in flight, never reuses: Home Assistant restarts wipe the
+ * sessions, and a connect is exactly what follows a restart. Resolves 'opened' or
+ * 'reused'; rejects with hass.callApi()'s plain object. Its rejection is always handled
+ * here, so a caller that abandons it via withTimeout leaves no unhandled rejection.
+ *
+ * The shared slot is released after PROXY_SESSION_TIMEOUT even if the POST never answers:
+ * hass.callApi() has no timeout of its own, and a POST hung on a dead keep-alive socket
+ * (a wall tablet after a Wi-Fi roam) would otherwise hold every card of the window on it
+ * until the OS gives up on the connection. The next caller then posts afresh.
+ */
+let proxySessionCall = null;
+let proxySessionAt = 0;
+const requestProxySession = (hass, maxAge) => {
+  if (maxAge > 0 && Date.now() - proxySessionAt < maxAge) return Promise.resolve('reused');
+  if (!proxySessionCall) {
+    const call = hass.callApi('POST', PROXY_SESSION_API)
+      .then(() => { proxySessionAt = Date.now(); return 'opened'; });
+    proxySessionCall = call;
+    const release = () => { if (proxySessionCall === call) proxySessionCall = null; };
+    call.then(release, release);
+    setTimeout(release, PROXY_SESSION_TIMEOUT);
+  }
+  return proxySessionCall;
+};
 
 /** A dead RPC peer swallows calls without ever rejecting, which would hang recovery. */
 export const withTimeout = (promise, ms) => Promise.race([
@@ -387,7 +446,20 @@ class ScryptedCameraCard extends HTMLElement {
     // the ring" in PLAN_F11.
     this._tally_ = new Map();
     this._debugTimer = null;
-    this._onVisibility = () => this._syncPlayback();
+    // Timers stall while a phone sleeps, so the proxy session may have lapsed by the time
+    // the dashboard is visible again. Refreshed for what the held client may open next
+    // (cluster sockets, engine.io reconnects) - not awaited: resuming playback itself is
+    // _video.play() and sends nothing through the proxy, and a reconnect via _start()
+    // opens a session of its own. Shared between the cards of the window; a failure is
+    // only traced - the next connect opens a fresh one and latches on a refusal.
+    this._onVisibility = () => {
+      if (document.visibilityState === 'visible' && this._client
+        && this._route === 'integration') {
+        this._openProxySession(PROXY_SESSION_REUSE, true)
+          .catch((err) => this._trace(`proxy session refresh failed: ${err.message || err}`));
+      }
+      this._syncPlayback();
+    };
     this._onOnline = () => this._onNetworkBack();
   }
 
@@ -1038,6 +1110,11 @@ class ScryptedCameraCard extends HTMLElement {
         // failures that follow one another are allowed to reach the bound. The fallback
         // counts as worked - the card has a base URL and is about to connect.
         this._resolverFailures = 0;
+        // After the counter reset, so a resolve that worked still ends the resolver run
+        // when the session fails. Only when the proxy is what we connect to - a
+        // fallen-back card is on ingress now and has its own session machinery. Before
+        // connectScryptedClient(), so the cookie exists when /login goes out.
+        if (this._route === 'integration') await this._openProxySession();
       } else {
         baseUrl = await withTimeout(this._ingressBaseUrl(gen), INGRESS_TIMEOUT);
         // Inside the ingress branch, not shared: the sentence names the ingress session
@@ -1091,6 +1168,14 @@ class ScryptedCameraCard extends HTMLElement {
       }
       this._client = client;
       this._clientDead = false;
+      // Registered only once a client exists: a card that latched or failed before this
+      // point must not keep posting for the life of the page. Cleared by _dropClient()
+      // with the client. The gen guard is the ingress keepalive's, for the same reason.
+      if (this._route === 'integration' && gen === this._connectGen) {
+        this._sessionEvery(PROXY_SESSION_REFRESH, () => this._openProxySession(
+          PROXY_SESSION_REUSE, true,
+        ).catch((err) => this._trace(`proxy session refresh failed: ${err.message || err}`)));
+      }
       // The RPC connection dying (add-on restart, expired ingress session,
       // dropped websocket) leaves the peer connection looking fine, so this is
       // the only place that failure surfaces.
@@ -1176,6 +1261,21 @@ class ScryptedCameraCard extends HTMLElement {
           + ' - this needs an administrator account');
         return;
       }
+      // Refused, not failed - see isAuthRejection(). The loop this replaces is what got
+      // browsers IP-banned by Home Assistant when koush/ha_scrypted started requiring a
+      // session (PLAN_BUG03), and what kept a non-admin ingress card at one 403 every
+      // 30 s after Home Assistant 2026.10. Pressing play still tries again - a person
+      // asking, not a loop. A refusal by Home Assistant itself says so; only a refused
+      // /login is attributed to Scrypted.
+      if (isAuthRejection(err)) {
+        console.warn('[scrypted-card] login refused', err);
+        const what = err.authRejected
+          ? String(err.message)
+          : `Scrypted login refused (HTTP ${rejectedStatus(err) || '401/403'})`
+            + ` on the ${this._route || 'unknown'} route`;
+        this._latchOutage(`${what} - not retried automatically. Press play to try again`);
+        return;
+      }
       // The only place the latch is read, and it gates the *scheduling* of the next
       // attempt - never the entry to _start(). Gating entry is how the card ends up
       // stranded: _start() returns before doing anything, so nothing recomputes the
@@ -1186,7 +1286,7 @@ class ScryptedCameraCard extends HTMLElement {
         // number means the same thing here - this many failures in a row is when the
         // card stops being optimistic.
         if (this._resolverLatched()) {
-          this._latchResolver(String(err.message || err));
+          this._latchOutage(String(err.message || err));
           return;
         }
       }
@@ -1246,7 +1346,7 @@ class ScryptedCameraCard extends HTMLElement {
    * Marked as a resolver failure even though it ends on the ingress side. That keeps the
    * bound reachable: without the mark this path would retry every 30 s for the life of
    * the page, which is the storm _start()'s refusal branch exists to prevent, and it
-   * would also leave _latchResolver() as machinery nothing can reach.
+   * would also leave _latchOutage() as machinery nothing can reach.
    */
   async _ingressFallback(gen, proxyErr) {
     const both = (why) => resolverError(
@@ -1366,15 +1466,14 @@ class ScryptedCameraCard extends HTMLElement {
    * proxy authenticates server-side and answers /login with the same fields
    * @scrypted/client validates, so connectScryptedClient() cannot tell the two apart.
    *
-   * Deliberately no Supervisor call, no cookie and no keepalive. The symmetry with
-   * _ingressBaseUrl() invites copying its session machinery across, and there is nothing
-   * to copy it for: that machinery keeps a Supervisor-issued ingress session alive,
-   * while the proxy view authenticates every request with the integration's own bearer
-   * token and requires no session of ours. Its absence is not an oversight.
+   * No Supervisor call here. The proxy does need a session of ours since
+   * koush/ha_scrypted 2026-12-13 - an HttpOnly cookie, not the ingress machinery:
+   * _openProxySession() opens it in _start() and the keepalive registered after connect
+   * refreshes it. Resolving the base URL itself stays free of network calls.
    *
    * Every failure throws a resolverError, and none of them is permanent: panel presence
    * is environment state with real transient windows, because the integration removes
-   * its panel while an entry reloads and adds it back with a freshly retrieved token.
+   * its panel while an entry reloads and adds it back.
    * The bound lives in _start()'s catch and the way back in _rearmResolver().
    */
   _proxyBaseUrl() {
@@ -1424,10 +1523,10 @@ class ScryptedCameraCard extends HTMLElement {
 
     const panel = matched[0];
     // Prefer the path the integration publishes over deriving one: __init__.py sets
-    // config._panel_custom.module_url to f"/api/{DOMAIN}/{token}/entrypoint.js", so
-    // taking it stops the card depending on the token being the remainder of url_path.
-    // The derivation is the fallback and is verified against
-    // frontend_url_path=f"{DOMAIN}_{token}", so neither source is a guess.
+    // config._panel_custom.module_url to /api/scrypted/<entry_id>/entrypoint.js, with the
+    // entry id lowercased, so taking it stops the card depending on how that path is
+    // built. The derivation is the fallback and is verified against the panel's
+    // url_path, scrypted_<entry_id>, so neither source is a guess.
     const moduleUrl = panel.config?._panel_custom?.module_url;
     const path = moduleUrl
       ? moduleUrl.replace(/entrypoint\.js$/, '')
@@ -1437,6 +1536,50 @@ class ScryptedCameraCard extends HTMLElement {
     // none, which would send every request one directory up. Measured in PLAN_F06 - do
     // not remove this as untidy.
     return new URL(path.endsWith('/') ? path : `${path}/`, location.origin).toString();
+  }
+
+  /**
+   * Opens or refreshes this browser's session with the koush/ha_scrypted proxy. Must run
+   * before anything on the integration route touches the proxy: without the cookie every
+   * request is a 401, and Home Assistant counts each one as a wrong login.
+   *
+   * A 404 means an integration older than the session endpoint, whose proxy needs no
+   * session - tolerated. 401/403 is Home Assistant refusing (most likely an IP that is
+   * already banned) and is marked, so _start() latches instead of looping. Anything else
+   * is a fault and retries. `quiet` is the refresh path: it repeats on a timer, so its
+   * outcomes go to _tally(), never to _trace() - one name each, so the overlay tells a
+   * refresh that posted or joined a POST in flight (proxySession), a recent success
+   * reused (proxySessionReused) and a missing endpoint (proxySessionMissing) apart.
+   * Failures are traced by the caller.
+   */
+  async _openProxySession(maxAge = 0, quiet = false) {
+    let outcome;
+    try {
+      outcome = await withTimeout(requestProxySession(this._hass, maxAge),
+        PROXY_SESSION_TIMEOUT);
+    } catch (err) {
+      const code = err && err.status_code;
+      if (code === 404) {
+        if (quiet) this._tally('proxySessionMissing');
+        else this._trace('proxy session: no endpoint (ha_scrypted before 2026-12-13)');
+        return;
+      }
+      if (code === 401 || code === 403) {
+        throw authRejection(code,
+          `Home Assistant refused the Scrypted proxy session (HTTP ${code})`);
+      }
+      throw new Error(`the Scrypted proxy session could not be opened (${
+        (err && (err.error || err.message)) || String(err)})`);
+    }
+    if (!outcome) {
+      throw new Error(`Home Assistant did not answer within ${PROXY_SESSION_TIMEOUT / 1000}s`
+        + ' while opening the Scrypted proxy session');
+    }
+    if (quiet) {
+      this._tally(outcome === 'opened' ? 'proxySession' : 'proxySessionReused');
+      return;
+    }
+    this._trace(`proxy session: ${outcome}`);
   }
 
   /**
@@ -1483,9 +1626,9 @@ class ScryptedCameraCard extends HTMLElement {
     this._panelsSeen = panels;
     // url_path *and* title, not the paths alone. The ambiguity failures are *about*
     // panel.title: a user told to rename the integration entry does so, the entry
-    // reloads, and if the path token turns out to be stable - rotation is an inference,
-    // not a measurement - a url_path-only signature would not change. The card would
-    // stay latched after the user performed exactly the fix it asked for.
+    // reloads, and since the path is the entry id - stable by construction - a
+    // url_path-only signature would not change. The card would stay latched after the
+    // user performed exactly the fix it asked for.
     const sig = JSON.stringify(this._scryptedPanels().map((p) => [p.url_path, p.title]).sort());
     if (sig === this._panelSig) return;
     this._panelSig = sig;
@@ -2044,9 +2187,12 @@ class ScryptedCameraCard extends HTMLElement {
    *
    * Three writes, and none of them is optional: _scheduleRetry() is what paints this
    * state today, so declining to arm its timer declines all of it.
+   *
+   * Also used for a refused login (isAuthRejection), which has the same property: a
+   * fourth attempt will not succeed where three did not.
    */
-  _latchResolver(reason) {
-    this._trace(`resolver latched: ${reason}`);
+  _latchOutage(reason) {
+    this._trace(`latched: ${reason}`);
     this._outageReason = String(reason);
     // Without this the card can end up silent. _syncStatus() returns without writing
     // while `_outageFromLive && !_escalated`, and _escalated is otherwise set only by
