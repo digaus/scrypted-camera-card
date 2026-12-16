@@ -7,6 +7,20 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
+## [0.5.6] - 2026-12-16
+
+### Fixed
+
+- **Cards on the integration route work again with `koush/ha_scrypted` from 2026-12-13 on.**
+  That release (GHSA-w4r5-25v5-4fj4) only lets a browser through its proxy with a session
+  cookie its own sidebar panel used to obtain, so cards failed with HTTP 401 until the panel
+  had been opened once. The card now opens and refreshes that session itself, once per
+  browser window for all cards. Older versions of the integration keep working.
+- **A refused login no longer retries forever.** Every 401 through Home Assistant counts as a
+  failed login against the browser's IP, so a card looping on one every 30 s got that browser
+  banned from Home Assistant. A login refused with HTTP 401 or 403 — on either route — now
+  stops with a message; pressing play tries again.
+
 ## [0.5.5] - 2026-08-24
 
 ### Added
