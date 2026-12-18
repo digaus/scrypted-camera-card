@@ -2013,9 +2013,10 @@ class ScryptedCameraCard extends HTMLElement {
       // audio direction, and the camera must be able to play it back.
       this._mic.hidden = !(session.canTalk && this._intercom);
       // Every new stream starts muted, so a session that healed itself while the
-      // dashboard was unattended never comes back unexpectedly loud. Not while talk
-      // holds the speaker on: someone is talking through this card right now, and a
-      // heal mid-sentence must not cut the answer off.
+      // dashboard was unattended never comes back unexpectedly loud. Not while talk is
+      // what turned the speaker on: that sound is part of the answer in progress, and a
+      // heal mid-sentence must not cut it off. Sound the user set themselves keeps the
+      // old rule, so with `unmute_on_talk` off this is 0.5.7.
       if (!this._talkUnmuted) this._video.muted = true;
       this._syncSpeaker();
       this._speaker.hidden = !session.canListen;

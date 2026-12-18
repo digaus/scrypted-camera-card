@@ -330,7 +330,9 @@ class ScryptedCameraCardEditor extends HTMLElement {
       name: c.name || '',
       aspect_ratio: c.aspect_ratio || '',
       autoplay: !!c.autoplay,
-      unmute_on_talk: !!c.unmute_on_talk,
+      // Strict, as the card reads it: a hand-written "true" or 1 must not show a toggle
+      // that is on while the card treats the option as off.
+      unmute_on_talk: c.unmute_on_talk === true,
       destination: c.destination || NO_DESTINATION,
       // The stand-in only where the field is a dropdown, because only a dropdown needs one.
       // Not filled in from a pre-0.5.0 `addon` either: the card does not read that key, so
