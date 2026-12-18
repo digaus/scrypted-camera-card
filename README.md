@@ -161,6 +161,7 @@ device: "121"          # Scrypted device id (as in /#/device/121) or its name
 name: Eingang          # optional, shown in the control bar
 aspect_ratio: 16 / 9   # optional, any CSS aspect-ratio value
 autoplay: false        # optional, default false - see below
+# unmute_on_talk: true       # optional, default false - see below
 # debug: true                # optional - shows the card's internal state while it is
                              # not streaming, see below
 # destination: low-resolution  # optional, see below
@@ -208,6 +209,13 @@ has been started - by autoplay or by the button - the card keeps trying to hold
 it, and self-healing resumes it after an add-on restart, a dropped websocket or a
 network outage regardless of this setting. Pressing stop is what revokes that
 intent.
+
+**`unmute_on_talk`** makes the talk button answer, not just speak. Default `false`, which
+keeps talk and sound independent, as before. Set it to `true` and pressing talk also turns
+the camera's sound on, so you hear who you are talking to; ending talk turns it off again.
+If the sound was already on before talk, it stays on, and pressing the speaker button while
+talking hands the sound back to you. Leave it off on a device whose speaker its own
+microphone can hear, such as a wall tablet, where the two together can feed back.
 
 **`username` / `password`** are optional, apply to the **ingress** route only, and do two
 different things depending on why you set them.

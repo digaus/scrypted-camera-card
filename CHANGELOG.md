@@ -7,6 +7,17 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
+## [0.6.0] - 2026-12-18
+
+### Added
+
+- **New option `unmute_on_talk`: talk can turn the camera's sound on.** With it set, also in
+  the visual editor as "Turn sound on while talking", pressing talk turns the sound on and
+  ending talk turns it off again, so answering a visitor takes one button instead of two
+  ([#1](https://github.com/digaus/scrypted-camera-card/issues/1)). If the sound was already
+  on, it stays on, and pressing the speaker button while talking keeps whatever you set. Off
+  by default, so nothing changes until you turn it on.
+
 ## [0.5.7] - 2026-12-18
 
 ### Fixed

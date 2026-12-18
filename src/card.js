@@ -88,6 +88,9 @@ const INTERCOM_TIMEOUT = 10000;
 // it. The API's timeout is enforced inside Scrypted and cannot bound a peer that
 // never answers, so both calls still need withTimeout on top.
 const SNAPSHOT_TIMEOUT = 5000;
+// Shown when the browser refuses unmuted playback. Shared by _resumePlayback(), which
+// writes it, and _onMic(), which must not wipe it on success - see there.
+const SOUND_REFUSED = 'sound off - the browser refused to resume it, press speaker';
 // How often to ask for the decoded frame count while waiting for the first
 // picture. The watchdog polls the same stat every 5 s, which is far too coarse to
 // hand over the poster without a visible gap.
@@ -409,6 +412,11 @@ class ScryptedCameraCard extends HTMLElement {
     // the config option would make `autoplay: false` mean "never self-heal" and
     // leave the play button dead after an add-on restart.
     this._wantStream = false;
+    // Talk turned the speaker on, so ending talk turns it off again. Recorded at the press,
+    // never re-derived from the config: HA's editor calls setConfig() on every keystroke, and
+    // an option toggled mid-talk must not strand the speaker on. Cleared by _onSpeaker(),
+    // because a speaker press during talk hands the speaker back to the user.
+    this._talkUnmuted = false;
     this._connecting = false;
     // Attempt generation. The two bounds in _start() abandon rather than cancel,
     // so work from a superseded attempt can still be in flight and land later;
@@ -469,7 +477,7 @@ class ScryptedCameraCard extends HTMLElement {
       throw new Error('scrypted-camera-card: "device" (Scrypted id or name) is required');
     }
     const first = !this._config;
-    this._config = { autoplay: false, aspect_ratio: '16 / 9', ...config };
+    this._config = { autoplay: false, aspect_ratio: '16 / 9', unmute_on_talk: false, ...config };
     // The one name the card is given, read by whichever route _pickRoute() takes: an
     // integration entry's Name, or an add-on slug. `addon` from 0.4.0 and earlier is *not*
     // accepted as an alias - a deliberate break, announced in the CHANGELOG, so there is
@@ -1872,6 +1880,9 @@ class ScryptedCameraCard extends HTMLElement {
     // the same later, but only after the bounded endSession wait, and a permission
     // grant arriving in between must not find a live attempt.
     this._talkAttempt = null;
+    // Silences talk-turned-on sound now, not after the bounded wait for the session to end.
+    // The unconditional mute further down stays.
+    this._restoreSpeaker();
     this._session?.cancelMicrophone();
     for (const clear of this._streamTimers.splice(0)) clear();
     this._clearTimer('_graceTimer');
@@ -2002,8 +2013,11 @@ class ScryptedCameraCard extends HTMLElement {
       // audio direction, and the camera must be able to play it back.
       this._mic.hidden = !(session.canTalk && this._intercom);
       // Every new stream starts muted, so a session that healed itself while the
-      // dashboard was unattended never comes back unexpectedly loud.
-      this._video.muted = true;
+      // dashboard was unattended never comes back unexpectedly loud. Not while talk is
+      // what turned the speaker on: that sound is part of the answer in progress, and a
+      // heal mid-sentence must not cut it off. Sound the user set themselves keeps the
+      // old rule, so with `unmute_on_talk` off this is 0.5.7.
+      if (!this._talkUnmuted) this._video.muted = true;
       this._syncSpeaker();
       this._speaker.hidden = !session.canListen;
       this._clearTimer('_graceTimer');
@@ -2334,6 +2348,7 @@ class ScryptedCameraCard extends HTMLElement {
       this._talkAttempt = null;
       this._session.cancelMicrophone();
       this._syncMic(false);
+      this._restoreSpeaker();
     }
     // Deliberately no setPlayback while the microphone is off. The plugin's
     // setPlaybackInternal ignores the `video` flag entirely, so such a call
@@ -2360,12 +2375,13 @@ class ScryptedCameraCard extends HTMLElement {
       if (this._video.muted) return; // refused for some other reason
       this._video.muted = true;
       this._syncSpeaker();
-      this._status('sound off - the browser refused to resume it, press speaker');
+      this._status(SOUND_REFUSED);
       await this._video.play().catch(() => {});
     }
   }
 
   _onSpeaker() {
+    this._talkUnmuted = false;
     this._video.muted = !this._video.muted;
     this._syncSpeaker();
     if (!this._video.muted) this._resumePlayback();
@@ -2378,6 +2394,20 @@ class ScryptedCameraCard extends HTMLElement {
     // screen reader read, and they cannot drift while both are written here.
     this._speaker.innerHTML = on ? ICON_SOUND : ICON_MUTED;
     this._speaker.setAttribute('aria-pressed', String(on));
+  }
+
+  /**
+   * Undoes what talk did to the speaker, and nothing else: only when talk was what turned
+   * it on, and only if it is still on. Called by _stopTalkback(), by _onMic()'s two
+   * failure branches, by _syncPlayback()'s pending-prompt branch and by _stop(). A
+   * superseded talk attempt does not call it: whatever superseded it already did.
+   */
+  _restoreSpeaker() {
+    if (!this._talkUnmuted) return;
+    this._talkUnmuted = false;
+    if (this._video.muted) return;
+    this._video.muted = true;
+    this._syncSpeaker();
   }
 
   /**
@@ -2454,6 +2484,17 @@ class ScryptedCameraCard extends HTMLElement {
     const attempt = this._talkAttempt = {};
     const current = () => this._talkAttempt === attempt
       && this._session === session && this._control === control;
+    // Talk is how a visitor gets answered, and answering without hearing them is half
+    // an answer (issue #1). Opt-in, because speaker and microphone open together can
+    // feed back on a wall tablet. Synchronous on purpose: this is still the click's user
+    // activation, which is what lets an unmuted play() through the autoplay policy -
+    // after the permission prompt or setPlayback it would be gone.
+    if (this._config.unmute_on_talk === true && this._video.muted && !this._speaker.hidden) {
+      this._video.muted = false;
+      this._talkUnmuted = true;
+      this._syncSpeaker();
+      this._resumePlayback();
+    }
     // Before either call, not just before the slow one: setMicrophone() can sit on a
     // permission prompt of its own, and both are inside the window where the button
     // would otherwise look untouched. Still the off icon - talkback is not on yet.
@@ -2469,6 +2510,7 @@ class ScryptedCameraCard extends HTMLElement {
       if (!enabled || !this._isVisible()) {
         session.cancelMicrophone();
         this._syncMic(false);
+        this._restoreSpeaker();
         return;
       }
       const started = await withTimeout(
@@ -2478,13 +2520,18 @@ class ScryptedCameraCard extends HTMLElement {
       if (!current()) return;
       if (!started) throw new Error('camera did not start talkback');
       this._syncMic(true);
-      this._status('');
+      // Keep the refusal visible: _resumePlayback() may have written it at the press, and
+      // a blank status would leave a muted speaker with no explanation.
+      this._status(this._talkUnmuted && this._video.muted ? SOUND_REFUSED : '');
     } catch (err) {
       if (!current()) return;
       // Before a track is attached, setPlayback would wait for audio indefinitely.
       this._status(`talkback: ${err.message || err}`);
       if (session.micEnabled) await this._stopTalkback();
-      else this._syncMic(false);
+      else {
+        this._syncMic(false);
+        this._restoreSpeaker();
+      }
     } finally {
       if (current()) this._talkAttempt = null;
     }
@@ -2499,6 +2546,7 @@ class ScryptedCameraCard extends HTMLElement {
     const session = this._session;
     const control = this._control;
     this._syncMic(false);
+    this._restoreSpeaker();
     if (session) await session.setMicrophone(false).catch(() => {});
     if (!control) return;
     await withTimeout(
