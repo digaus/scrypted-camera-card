@@ -87,6 +87,7 @@ const LABELS = {
   name: 'Name',
   aspect_ratio: 'Aspect ratio',
   autoplay: 'Start streaming immediately',
+  unmute_on_talk: 'Turn sound on while talking',
   destination: 'Stream',
   source: 'Scrypted add-on or integration entry',
   username: 'Scrypted username',
@@ -98,6 +99,8 @@ const HELPERS = {
   // a typo cannot be caught here and surfaces on the card as `device "..." not found`.
   device: 'The id from the Scrypted URL (/#/device/121), or the camera name. Not checked here.',
   aspect_ratio: 'Any CSS aspect-ratio value, for example 16 / 9.',
+  unmute_on_talk: 'Pressing talk also turns the camera sound on, and ending talk turns it off again'
+    + ' - unless it was on already. Can feed back on a device whose speaker the microphone hears.',
   // Shorter than it was, because the list now carries what the prose used to: with a
   // dropdown of real names there is no Name-versus-host confusion left to warn about. What
   // remains is what "Automatic" means and the one thing the field cannot show - that
@@ -131,6 +134,7 @@ const buildSchema = (sources) => [
   { name: 'name', selector: { text: {} } },
   { name: 'aspect_ratio', selector: { text: {} } },
   { name: 'autoplay', selector: { boolean: {} } },
+  { name: 'unmute_on_talk', selector: { boolean: {} } },
   {
     name: 'destination',
     selector: {
@@ -326,6 +330,7 @@ class ScryptedCameraCardEditor extends HTMLElement {
       name: c.name || '',
       aspect_ratio: c.aspect_ratio || '',
       autoplay: !!c.autoplay,
+      unmute_on_talk: !!c.unmute_on_talk,
       destination: c.destination || NO_DESTINATION,
       // The stand-in only where the field is a dropdown, because only a dropdown needs one.
       // Not filled in from a pre-0.5.0 `addon` either: the card does not read that key, so
@@ -363,6 +368,7 @@ class ScryptedCameraCardEditor extends HTMLElement {
     put(config, 'name', value.name);
     put(config, 'aspect_ratio', value.aspect_ratio);
     put(config, 'autoplay', value.autoplay);
+    put(config, 'unmute_on_talk', value.unmute_on_talk);
     // Absent, never empty: an absent `destination` is what "Scrypted decides" means,
     // and the YAML should not carry a key the user did not set.
     put(config, 'destination', value.destination === NO_DESTINATION ? '' : value.destination);
