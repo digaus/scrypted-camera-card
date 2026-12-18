@@ -354,10 +354,11 @@ const requestProxySession = (hass, maxAge) => {
 };
 
 /** A dead RPC peer swallows calls without ever rejecting, which would hang recovery. */
-export const withTimeout = (promise, ms) => Promise.race([
-  promise,
-  new Promise((resolve) => setTimeout(resolve, ms)),
-]);
+export const withTimeout = (promise, ms) => {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
 
 class ScryptedCameraCard extends HTMLElement {
   static getStubConfig() {
@@ -933,7 +934,10 @@ class ScryptedCameraCard extends HTMLElement {
       // withTimeout resolves undefined instead of rejecting, so this is not
       // paranoia: without it, undefined goes into the next RPC call against a peer
       // that just proved it is not answering, and that call can hang unbounded.
-      if (!mo) return;
+      // The other two: a newer poster request or a device change has made this result
+      // useless, so the second RPC is skipped. The gen check before _setPoster below
+      // stays the authority.
+      if (!mo || gen !== this._posterGen || device !== this._device) return;
       const buffer = await withTimeout(
         this._client.mediaManager.convertMediaObjectToBuffer(mo, 'image/jpeg'),
         SNAPSHOT_TIMEOUT,
@@ -1681,6 +1685,8 @@ class ScryptedCameraCard extends HTMLElement {
 
     const session = new BrowserSession({
       onTrack: (event) => {
+        // Tracks from a superseded session must not reach the card's <video>.
+        if (this._session !== session) return;
         // Do not trust event.streams here. The plugin adds the video and audio
         // transceivers as two independent werift tracks with no `streams` option
         // (ffmpeg-to-wrtc.ts, addTrack), so there is no shared msid: a track can
@@ -1709,12 +1715,32 @@ class ScryptedCameraCard extends HTMLElement {
     this._syncPoster();
 
     try {
-      this._control = await this._openControl(session);
+      const control = await this._openControl(session);
+      if (this._session !== session) {
+        // Superseded while the camera negotiated: stop, recover, teardown or reconfigure
+        // ran meanwhile and owns what happens next - so no retry from here, and nothing
+        // on screen may change. The camera already set its session up, though, and this
+        // is the only handle that can end it. Not awaited: nothing waits for it, and
+        // _start() would hold _connecting for as long as a dead peer takes to not answer.
+        // The try is for the same reason as in _stop(): a dead RPC proxy can throw
+        // synchronously, before .catch attaches.
+        this._trace('play: superseded, ending late session');
+        if (control) {
+          try {
+            control.endSession().catch(() => {});
+          } catch (err) {
+            console.warn('[scrypted-card] ending a superseded session failed', err);
+          }
+        }
+        return;
+      }
+      this._control = control;
       this._scheduleRefresh();
       this._startWatchdog();
       this._watchFirstFrame();
       this._syncPlayback();
     } catch (err) {
+      if (this._session !== session) { this._trace('play: superseded, failure dropped'); return; }
       // _scheduleRetry() below writes both overlay layers itself, and the retry it
       // queues must not sit behind a session end nobody is waiting for.
       await this._stop({ resetOverlay: false, awaitEnd: false });
@@ -1773,12 +1799,17 @@ class ScryptedCameraCard extends HTMLElement {
     // checks *throw*. An early return would leave _play() with this._session assigned
     // but no control, no watchdog and no queued retry: a spinner nothing recovers from.
     // Throwing hands it to _play()'s catch, which is what feeds the retry machinery.
+    // The checks still throw for every failure; the only early return is for a
+    // superseded session (this._session !== session). That one is safe: _play() checks
+    // the same condition before touching any state, and whoever superseded the session
+    // owns the retry.
     // The signaling session is the one that used to be unbounded, and it was the whole
     // of BUG01: it is also the call the bound can only abandon, not cancel. The plugin
-    // may finish setting the session up afterwards and nothing will ever end it -
-    // _control was never assigned, so there is no handle to call endSession() on. _stop()
-    // closes the local peer connection, which is what makes the remote side fall away;
-    // the session itself lingers until Scrypted expires it.
+    // may finish setting the session up afterwards and, after a timeout, nothing will
+    // ever end it - _control was never assigned, so there is no handle to call
+    // endSession() on (a superseded session that does get its control is ended by
+    // _play() instead). _stop() closes the local peer connection, which is what makes
+    // the remote side fall away; the session itself lingers until Scrypted expires it.
     // Each failure names the phase it timed out in, because a bound that is too tight
     // for a slow network fails on hardware we never see and arrives as a bug report.
     if (!destination) {
@@ -1797,11 +1828,13 @@ class ScryptedCameraCard extends HTMLElement {
       this._device.getVideoStream({ destination }),
       STREAM_TIMEOUT,
     );
+    if (this._session !== session) return;
     if (!mo) throw new Error(`no "${destination}" stream from the camera`);
     const channel = await withTimeout(
       this._client.mediaManager.convertMediaObject(mo, RTC_SIGNALING_CHANNEL),
       STREAM_TIMEOUT,
     );
+    if (this._session !== session) return;
     if (!channel) throw new Error(`no signaling channel for the "${destination}" stream`);
     const control = await withTimeout(
       channel.startRTCSignalingSession(session),
@@ -1835,6 +1868,11 @@ class ScryptedCameraCard extends HTMLElement {
    */
   async _stop({ resetOverlay = true, awaitEnd = true } = {}) {
     this._trace(`stop: overlay=${resetOverlay ? 1 : 0}`);
+    // Release the microphone and invalidate a pending talk attempt first. close() does
+    // the same later, but only after the bounded endSession wait, and a permission
+    // grant arriving in between must not find a live attempt.
+    this._talkAttempt = null;
+    this._session?.cancelMicrophone();
     for (const clear of this._streamTimers.splice(0)) clear();
     this._clearTimer('_graceTimer');
     this._stableTimer = false;
@@ -1927,14 +1965,15 @@ class ScryptedCameraCard extends HTMLElement {
    * extend them or the stream dies without any error.
    */
   async _scheduleRefresh() {
-    if (!this._control) return;
-    const at = await this._control.getRefreshAt().catch(() => null);
-    if (!at) return;
+    const control = this._control;
+    if (!control) return;
+    const at = await control.getRefreshAt().catch(() => null);
+    if (!at || this._control !== control) return;
     const delay = Math.max(1000, at - Date.now() - REFRESH_MARGIN);
     this._after(delay, async () => {
-      if (!this._control) return;
-      await this._control.extendSession().catch(() => {});
-      this._scheduleRefresh();
+      if (this._control !== control) return;
+      await control.extendSession().catch(() => {});
+      if (this._control === control) this._scheduleRefresh();
     });
   }
 
@@ -2039,11 +2078,9 @@ class ScryptedCameraCard extends HTMLElement {
       }, WATCHDOG_STALL);
     };
     arm();
-    // One cleanup entry, not one per re-arm, which is why this does not go through
-    // _after(): a card that stays hidden re-arms every WATCHDOG_STALL for as long as
-    // it stays hidden, and _after() would push a cancel into _streamTimers each time -
-    // an array growing without bound for the life of the stream. Closing over the
-    // handle keeps a single entry pointing at whichever timer is current.
+    // Re-arms replace the deadline in place, so one cleanup entry closing over
+    // `deadline` always cancels whichever timer is current. One entry per re-arm, which
+    // _after() would add, is not needed - that is why this does not go through it.
     this._streamTimers.push(() => clearTimeout(deadline));
     const id = setInterval(async () => {
       if (this._session !== session) { clearInterval(id); return; }
@@ -2290,8 +2327,13 @@ class ScryptedCameraCard extends HTMLElement {
     // Talkback must not survive going off screen: the camera's channel is
     // exclusive, and an invisible card holding it is invisible breakage.
     // _stopTalkback issues its own setPlayback; nothing else here does.
-    if (!on && this._session && this._session.micEnabled) {
+    if (!on && this._session?.micEnabled) {
       this._stopTalkback();
+    } else if (!on && this._talkAttempt) {
+      // Permission pending. No audio has reached the plugin yet.
+      this._talkAttempt = null;
+      this._session.cancelMicrophone();
+      this._syncMic(false);
     }
     // Deliberately no setPlayback while the microphone is off. The plugin's
     // setPlaybackInternal ignores the `video` flag entirely, so such a call
@@ -2399,7 +2441,7 @@ class ScryptedCameraCard extends HTMLElement {
    * the call never settles.
    */
   async _onMic() {
-    if (!this._session || !this._control) return;
+    if (!this._session || !this._control || !this._isVisible()) return;
     const session = this._session;
     const control = this._control;
 
@@ -2408,26 +2450,43 @@ class ScryptedCameraCard extends HTMLElement {
       return;
     }
 
+    if (this._talkAttempt) return;
+    const attempt = this._talkAttempt = {};
+    const current = () => this._talkAttempt === attempt
+      && this._session === session && this._control === control;
     // Before either call, not just before the slow one: setMicrophone() can sit on a
     // permission prompt of its own, and both are inside the window where the button
     // would otherwise look untouched. Still the off icon - talkback is not on yet.
     this._syncMic(false, true);
     try {
-      await session.setMicrophone(true);
+      const enabled = await session.setMicrophone(true);
+      // A superseded attempt (stop, recover, hide, _stopTalkback, or a newer stream)
+      // must not touch the button or the status line. Whatever superseded it already
+      // reset the button - _stop(), _stopTalkback() and _syncPlayback()'s hidden-card
+      // branch all call _syncMic(false) - and acting here would write into the newer
+      // session's UI.
+      if (!current()) return;
+      if (!enabled || !this._isVisible()) {
+        session.cancelMicrophone();
+        this._syncMic(false);
+        return;
+      }
       const started = await withTimeout(
         control.setPlayback({ audio: true, video: this._isVisible() }).then(() => true),
         INTERCOM_TIMEOUT,
       );
+      if (!current()) return;
       if (!started) throw new Error('camera did not start talkback');
-      // Stream was replaced meanwhile. The pulse is already gone without this path
-      // touching the button: _play() refuses to build a session while one is set, so
-      // the replacement went through _stop(), which resets the talk button.
-      if (this._session !== session) return;
       this._syncMic(true);
       this._status('');
     } catch (err) {
-      await this._stopTalkback();
+      if (!current()) return;
+      // Before a track is attached, setPlayback would wait for audio indefinitely.
       this._status(`talkback: ${err.message || err}`);
+      if (session.micEnabled) await this._stopTalkback();
+      else this._syncMic(false);
+    } finally {
+      if (current()) this._talkAttempt = null;
     }
   }
 
@@ -2436,6 +2495,7 @@ class ScryptedCameraCard extends HTMLElement {
    * has to run on every path that ends talking - not just the button.
    */
   async _stopTalkback() {
+    this._talkAttempt = null;
     const session = this._session;
     const control = this._control;
     this._syncMic(false);
@@ -2481,8 +2541,14 @@ class ScryptedCameraCard extends HTMLElement {
 
   // Stream-scoped: cleared on every stop, including a recovery restart.
   _after(delay, fn) {
-    const id = setTimeout(fn, delay);
-    this._streamTimers.push(() => clearTimeout(id));
+    const cancel = () => clearTimeout(id);
+    const id = setTimeout(() => {
+      const index = this._streamTimers.indexOf(cancel);
+      if (index < 0) return;
+      this._streamTimers.splice(index, 1);
+      fn();
+    }, delay);
+    this._streamTimers.push(cancel);
   }
 
   _every(delay, fn) {

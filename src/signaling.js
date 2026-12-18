@@ -96,17 +96,32 @@ export class BrowserSession {
       // indicator lit, which reads as "still listening". Detaching also stops the
       // RTP, but that alone does not free the camera's talkback channel: the
       // caller still has to stop the intercom via setPlayback({audio:false}).
+      this.cancelMicrophone();
       await this.micSender.replaceTrack(null).catch(() => {});
-      this._stopMicStream();
       return false;
     }
 
-    if (!this.micStream) {
-      this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (this.micEnabled) return true;
+    if (this._micRequest) return false;
+    const request = this._micRequest = {};
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // A permission prompt can outlive the card or a visibility change.
+      if (this._micRequest !== request) {
+        for (const track of stream.getTracks()) track.stop();
+        return false;
+      }
+      this.micStream = stream;
+      await this.micSender.replaceTrack(stream.getAudioTracks()[0]);
+      if (this._micRequest !== request) return false;
+      this.micEnabled = true;
+      return true;
+    } catch (err) {
+      if (this._micRequest === request) this.cancelMicrophone();
+      throw err;
+    } finally {
+      if (this._micRequest === request) this._micRequest = null;
     }
-    await this.micSender.replaceTrack(this.micStream.getAudioTracks()[0]);
-    this.micEnabled = true;
-    return true;
   }
 
   /**
@@ -129,7 +144,9 @@ export class BrowserSession {
   }
 
   close() {
-    this._stopMicStream();
+    this._closed = true;
+    this.cancelMicrophone();
+    this.micSender = null;
     if (this.pc) {
       for (const sender of this.pc.getSenders()) {
         if (sender.track) sender.track.stop();
@@ -140,6 +157,7 @@ export class BrowserSession {
   }
 
   async _peerConnection(setup) {
+    if (this._closed) throw new Error('session closed');
     if (this.pc) return this.pc;
 
     const pc = new RTCPeerConnection(setup.configuration || {});
@@ -217,7 +235,8 @@ export class BrowserSession {
     });
   }
 
-  _stopMicStream() {
+  cancelMicrophone() {
+    this._micRequest = null;
     this.micEnabled = false;
     if (!this.micStream) return;
     for (const track of this.micStream.getTracks()) track.stop();
