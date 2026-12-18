@@ -7,6 +7,27 @@ All notable changes to this card. Format per
 Entries are added once an implementation is verified — not when it is merely
 implemented. Version and date are filled in at release time.
 
+## [0.5.7] - 2026-12-18
+
+### Fixed
+
+- **Talkback no longer leaves the microphone on.** Pressing talk twice while the browser was
+  still asking for microphone permission started two recordings and only ever stopped one, so
+  the browser's recording indicator stayed on until the page was reloaded. A permission granted
+  after the stream had already stopped, or while the card was off screen, no longer starts the
+  microphone or the camera's intercom either.
+- **Stopping a stream while it is still connecting really stops it.** A camera that finished
+  negotiating after stop was pressed used to be attached to the stopped card anyway, and a
+  negotiation that failed late could tear down the stream started after it.
+- **A denied microphone permission no longer disturbs the next talk press**, and the talk
+  button no longer shows "talking" after talk was cancelled.
+
+### Changed
+
+- **While the browser is asking for microphone permission, further presses of the talk
+  button are ignored**, and scrolling the card off screen or switching tabs cancels that talk
+  attempt. Press talk again once the card is back.
+
 ## [0.5.6] - 2026-12-16
 
 ### Fixed
